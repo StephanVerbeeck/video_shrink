@@ -35,59 +35,90 @@ type fileEntry struct {
 }
 
 func FilesSince(pattern string, since time.Time, sortBy FileSortBy, order SortOrder) (matches []string, err error) {
-	dir := filepath.Dir(pattern)
-	filePattern := filepath.Base(pattern)
-	lowerFilePattern := strings.ToLower(filePattern)
+	var patterns []string
+	isWildcardDrive := strings.HasPrefix(pattern, `*:\`) || strings.HasPrefix(pattern, `*:/`)
+	if isWildcardDrive {
+		for drive := 'a'; drive <= 'z'; drive++ {
+			patterns = append(patterns, string(drive)+pattern[1:])
+		}
+	} else {
+		patterns = []string{pattern}
+	}
 
 	var entries []fileEntry
 
-	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	for _, p := range patterns {
+		dir := filepath.Dir(p)
+		filePattern := filepath.Base(p)
+		lowerFilePattern := strings.ToLower(filePattern)
+
+		// Valideer de syntax van het bestandspatroon vooraf
+		if _, matchErr := filepath.Match(lowerFilePattern, ""); matchErr != nil {
+			return nil, matchErr
 		}
 
-		if !d.IsDir() {
-			matched, matchErr := filepath.Match(lowerFilePattern, strings.ToLower(d.Name()))
-			if matchErr != nil {
-				return matchErr
+		// Sla niet-bestaande schijven of basismappen over bij een wildcard-schijf (*:\...)
+		if isWildcardDrive {
+			if _, statErr := os.Stat(dir); statErr != nil {
+				continue
 			}
+		}
 
-			if matched {
-				var info os.FileInfo
-				var infoErr error
-
-				// Haal FileInfo op als we moeten filteren op datum OF sorteren op grootte/datum
-				if !since.IsZero() || sortBy == SortBySize || sortBy == SortByDate {
-					info, infoErr = d.Info()
-					if infoErr != nil {
-						return nil // Sla bestand over als info niet gelezen kan worden
+		err = filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				// Negeer ontoegankelijke systeemmappen (zoals System Volume Information) bij schijfscans
+				if isWildcardDrive && (os.IsNotExist(walkErr) || os.IsPermission(walkErr)) {
+					if d != nil && d.IsDir() {
+						return filepath.SkipDir
 					}
+					return nil
 				}
-
-				if !since.IsZero() && info.ModTime().Before(since) {
-					return nil // Sla bestand over omdat het te oud is
-				}
-
-				entry := fileEntry{
-					path: path,
-					name: strings.ToLower(d.Name()), // Case-insensitive sortering op naam
-				}
-				if info != nil {
-					entry.size = info.Size()
-					entry.modTime = info.ModTime()
-				}
-
-				entries = append(entries, entry)
+				return walkErr
 			}
-		}
-		return nil
-	})
 
-	if err != nil {
-		return nil, err
+			if !d.IsDir() {
+				matched, matchErr := filepath.Match(lowerFilePattern, strings.ToLower(d.Name()))
+				if matchErr != nil {
+					return matchErr
+				}
+
+				if matched {
+					var info os.FileInfo
+					var infoErr error
+
+					// Haal FileInfo op als we moeten filteren op datum OF sorteren op grootte/datum
+					if !since.IsZero() || sortBy == SortBySize || sortBy == SortByDate {
+						info, infoErr = d.Info()
+						if infoErr != nil {
+							return nil // Sla bestand over als info niet gelezen kan worden
+						}
+					}
+
+					if !since.IsZero() && info.ModTime().Before(since) {
+						return nil // Sla bestand over omdat het te oud is
+					}
+
+					entry := fileEntry{
+						path: path,
+						name: strings.ToLower(d.Name()), // Case-insensitive sortering op naam
+					}
+					if info != nil {
+						entry.size = info.Size()
+						entry.modTime = info.ModTime()
+					}
+
+					entries = append(entries, entry)
+				}
+			}
+			return nil
+		})
+
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	// Sorteer de verzamelde bestanden
+	// Sorteer de verzamelde bestanden nadat alle schijven zijn gescand
 	slices.SortFunc(entries, func(a, b fileEntry) int {
 		var res int
 		switch sortBy {

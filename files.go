@@ -8,7 +8,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -30,7 +29,7 @@ func ExeDir() string {
 	if err != nil {
 		exePath = os.Args[0]
 	}
-	return path.Dir(exePath)
+	return filepath.Dir(exePath)
 }
 
 // CopyFile kopieert de inhoud van src naar dst

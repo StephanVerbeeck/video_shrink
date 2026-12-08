@@ -31,13 +31,11 @@ type ProbeData struct {
 	} `json:"streams"`
 }
 
-const (
-	shrunkDoneFile    = "shrunk done.txt"
-	shrunkFailedFile  = "shrunk failed.txt"
-	shrunkSkippedFile = "shrunk skipped.txt"
-)
-
 var (
+	shrunkDoneFile    = Path(ExeDir(), "shrunk done.txt")
+	shrunkFailedFile  = Path(ExeDir(), "shrunk failed.txt")
+	shrunkSkippedFile = Path(ExeDir(), "shrunk skipped.txt")
+
 	// Regex om size en de subvelden van time (uur:minuut:seconde) direct te matchen
 	progressLineRegex = regexp.MustCompile(`size\s*=\s*([^\s]+).*?time\s*=\s*([0-9]+):([0-9]+):([0-9.]+)`)
 	// Matcht regels die beginnen met een component in vierkante haakjes en een foutwoord bevatten
@@ -45,6 +43,7 @@ var (
 	killedByBitrate bool
 	killedByErrors  bool
 	errorCount      int
+	maxBitrateK     float64
 	command         = "shrink" // default command (if not specified on the command line before the file-wildcards)
 	inputFiles      []string
 	totalSize       int64
@@ -70,22 +69,15 @@ func main() {
 			command = pattern
 			continue
 		case "new": // only shrink files that have been added since the previous shrink
-			fileSince = FileModified(Path(ExeDir(), shrunkDoneFile))
+			fileSince = FileModified(shrunkDoneFile)
 			command = "shrink"
 			continue
-		}
-
-		if strings.HasPrefix(pattern, `*:\`) {
-			for drive := 'a'; drive <= 'z'; drive++ {
-				if DirExists(string(drive) + `:\`) {
-					patterns = append(patterns, string(drive)+pattern[1:])
-				}
-			}
-		} else {
+		default:
 			patterns = append(patterns, pattern)
 		}
 	}
 	for _, pattern := range patterns {
+		log.Println("Scanning", pattern)
 		files, err := FilesSince(pattern, fileSince, SortBySize, Descending)
 		if err != nil {
 			log.Printf("No video files here: %v\n", err)
@@ -98,44 +90,45 @@ func main() {
 		return !isVideoFile(fileName)
 	})
 
+	inputFiles = slices.DeleteFunc(inputFiles, func(fileName string) bool {
+		return strings.Contains(fileName, "_shrink.") || strings.Contains(fileName, "_unshrink.") || strings.Contains(fileName, `\XXX\`)
+	})
+
 	if command == "shrink" {
 		inputFiles = slices.DeleteFunc(inputFiles, func(fileName string) bool {
 			return strings.Contains(fileName, "_shrink.") || strings.Contains(fileName, "_unshrink.") || strings.Contains(fileName, `\XXX\`)
 		})
 
-		log.Printf("Found %d files (since %s).\n", len(inputFiles), TimeStamp(fileSince))
+		if len(inputFiles) > 1 { // if 1 specific file then proceed even if previously faled/skipped/succeeded
+			log.Printf("Found %d files (since %s).\n", len(inputFiles), TimeStamp(fileSince))
 
-		processedFiles := loadShrunkList(Path(ExeDir(), shrunkDoneFile))
-		if len(processedFiles) > 0 {
-			inputFiles = slices.DeleteFunc(inputFiles, func(fileName string) bool {
-				_, exists := processedFiles[fileName]
-				return exists
-			})
-			log.Printf(`Excluded %d already processed file(s) found in "shrunk done.txt".\n`, len(processedFiles))
-		}
+			processedFiles := loadShrunkList(shrunkDoneFile)
+			if len(processedFiles) > 0 {
+				inputFiles = slices.DeleteFunc(inputFiles, func(fileName string) bool {
+					_, exists := processedFiles[fileName]
+					return exists
+				})
+				log.Printf(`Excluded %d already processed file(s) found in "%s".\n`, len(processedFiles), shrunkDoneFile)
+			}
 
-		failedFiles := loadShrunkList(Path(ExeDir(), shrunkFailedFile))
-		if len(failedFiles) > 0 {
-			inputFiles = slices.DeleteFunc(inputFiles, func(fileName string) bool {
-				_, exists := failedFiles[fileName]
-				return exists
-			})
-			log.Printf(`Excluded %d already processed file(s) found in "shrunk failed.txt".\n`, len(failedFiles))
-		}
+			failedFiles := loadShrunkList(shrunkFailedFile)
+			if len(failedFiles) > 0 {
+				inputFiles = slices.DeleteFunc(inputFiles, func(fileName string) bool {
+					_, exists := failedFiles[fileName]
+					return exists
+				})
+				log.Printf(`Excluded %d already processed file(s) found in "%s".\n`, len(failedFiles), shrunkFailedFile)
+			}
 
-		skippedFiles := loadShrunkList(Path(ExeDir(), shrunkSkippedFile))
-		if len(skippedFiles) > 0 {
-			inputFiles = slices.DeleteFunc(inputFiles, func(fileName string) bool {
-				_, exists := skippedFiles[fileName]
-				return exists
-			})
-			log.Printf(`Excluded %d skipped processing file(s) found in "shrunk skipped.txt".\n`, len(skippedFiles))
+			skippedFiles := loadShrunkList(shrunkSkippedFile)
+			if len(skippedFiles) > 0 {
+				inputFiles = slices.DeleteFunc(inputFiles, func(fileName string) bool {
+					_, exists := skippedFiles[fileName]
+					return exists
+				})
+				log.Printf(`Excluded %d skipped processing file(s) found in "%s".\n`, len(skippedFiles), shrunkSkippedFile)
+			}
 		}
-	}
-	if command == "commit" {
-		inputFiles = slices.DeleteFunc(inputFiles, func(fileName string) bool {
-			return strings.Contains(fileName, "_shrink.") || strings.Contains(fileName, "_unshrink.") || strings.Contains(fileName, `\XXX\`)
-		})
 	}
 
 	log.Printf("Found %d files to process (since %s).\n", len(inputFiles), TimeStamp(fileSince))
@@ -239,6 +232,7 @@ func main() {
 		globalBitrate := parseBitrate(probe.Format.BitRate)
 		modernCodecs := []string{"h264", "hevc", "av1", "vp9"} // efficiënte codecs die we NIET hoeven te converteren
 		doConvert := globalBitrate > 1500000 || !slices.Contains(modernCodecs, videoCodec)
+		requiredShrink := 0.80
 
 		ffmpegArgs := []string{
 			"-hide_banner",
@@ -247,29 +241,29 @@ func main() {
 		}
 
 		// Als het om een AVI-bestand gaat, zet automatich repareren aan
+		// AVI files often contain older codecs which are poorly implemented in hardware based decoding
 		if strings.HasSuffix(strings.ToLower(inputFile), ".avi") {
 			ffmpegArgs = append(ffmpegArgs,
 				"-fflags", "+genpts",
 			)
-		}
-
-		// Hardware-specifieke decodering vlaggen toevoegen
-		switch hw {
-		case "QSV":
-			ffmpegArgs = append(ffmpegArgs,
-				"-hwaccel", "qsv",
-				"-hwaccel_output_format", "qsv",
-			)
-		case "CUDA":
-			ffmpegArgs = append(ffmpegArgs,
-				"-hwaccel", "cuda",
-				"-hwaccel_output_format", "cuda",
-			)
-		case "AMF":
-			ffmpegArgs = append(ffmpegArgs,
-				"-hwaccel", "d3d11va",
-				"-hwaccel_output_format", "d3d11va",
-			)
+		} else { // Hardware-specifieke decodering vlaggen toevoegen
+			switch hw {
+			case "QSV":
+				ffmpegArgs = append(ffmpegArgs,
+					"-hwaccel", "qsv",
+					"-hwaccel_output_format", "qsv",
+				)
+			case "CUDA":
+				ffmpegArgs = append(ffmpegArgs,
+					"-hwaccel", "cuda",
+					"-hwaccel_output_format", "cuda",
+				)
+			case "AMF":
+				ffmpegArgs = append(ffmpegArgs,
+					"-hwaccel", "d3d11va",
+					"-hwaccel_output_format", "d3d11va",
+				)
+			}
 		}
 
 		ffmpegArgs = append(ffmpegArgs,
@@ -281,8 +275,6 @@ func main() {
 			"-map", "0:s?",
 		)
 
-		requiredShrink := 0.80
-
 		// what to do with the video resolution
 		if vWidth > 1280 && vHeight > 800 && vWidth > vHeight { // if larger than 720p and not portrait mode
 			scale := min(float64(1280)/float64(vWidth), float64(720)/float64(vHeight))
@@ -290,19 +282,24 @@ func main() {
 			newHeight := int(float64(vHeight) * scale)
 			newWidth = (newWidth / 2) * 2
 			newHeight = (newHeight / 2) * 2
-			switch hw {
-			case "QSV":
-				ffmpegArgs = append(ffmpegArgs, "-vf", fmt.Sprintf("scale_qsv=%d:%d", newWidth, newHeight))
-			case "CUDA":
-				ffmpegArgs = append(ffmpegArgs, "-vf", fmt.Sprintf("scale_cuda=%d:%d", newWidth, newHeight))
-			case "AMF", "":
+
+			if strings.HasSuffix(strings.ToLower(inputFile), ".avi") {
 				ffmpegArgs = append(ffmpegArgs, "-vf", fmt.Sprintf("scale=%d:%d", newWidth, newHeight))
+			} else {
+				switch hw {
+				case "QSV":
+					ffmpegArgs = append(ffmpegArgs, "-vf", fmt.Sprintf("scale_qsv=%d:%d", newWidth, newHeight))
+				case "CUDA":
+					ffmpegArgs = append(ffmpegArgs, "-vf", fmt.Sprintf("scale_cuda=%d:%d", newWidth, newHeight))
+				case "AMF", "":
+					ffmpegArgs = append(ffmpegArgs, "-vf", fmt.Sprintf("scale=%d:%d", newWidth, newHeight))
+				}
 			}
 			doConvert = true
 		}
 
 		// what to do with the video channels
-		if doConvert || globalBitrate > 1500000 || videoBitrate > 1200000 || !slices.Contains(modernCodecs, videoCodec) {
+		if doConvert || videoBitrate > 1200000 || !slices.Contains(modernCodecs, videoCodec) {
 			switch hw {
 			case "QSV": // INTEL GPU
 				ffmpegArgs = append(ffmpegArgs,
@@ -362,6 +359,23 @@ func main() {
 			doConvert = true
 		} else {
 			ffmpegArgs = append(ffmpegArgs, "-c:a", "copy")
+		}
+
+		// Determine original bitrate in bits/s from file size and duration, then calculate dynamic 10-minute bitrate limit
+		var origBitrateBps float64
+		durationSec, _ := strconv.ParseFloat(probe.Format.Duration, 64)
+		origFileSize := FileSize(inputFile)
+		if origFileSize > 0 && durationSec > 0 {
+			origBitrateBps = float64(origFileSize*8) / durationSec
+		} else if globalBitrate > 0 {
+			origBitrateBps = float64(globalBitrate)
+		} else {
+			origBitrateBps = float64(videoBitrate + audioBitrate)
+		}
+		origBitrateK := origBitrateBps / 1000.0
+		maxBitrateK = 1500.0
+		if origBitrateK > 0 {
+			maxBitrateK = min(1500.0, origBitrateK*requiredShrink)
 		}
 
 		ffmpegArgs = append(ffmpegArgs,
@@ -487,7 +501,7 @@ func main() {
 			}
 		}
 
-		appendShrunkList(Path(ExeDir(), shrunkDoneFile), inputFile)
+		appendShrunkList(shrunkDoneFile, inputFile)
 
 		freeBytesAfter, err := getFreeDiskSpaceBytes(inputFile)
 		if err == nil {
@@ -526,8 +540,8 @@ func OnMessage(msg string, cmd *exec.Cmd) {
 	secs, avgBitrateK, isProgressMsg := parseProgressLine(msg)
 	if isProgressMsg {
 		// 10 minuten = 600 seconden geëncodeerde videotijd
-		if secs >= 600 && avgBitrateK > 1200 {
-			log.Printf("=> WAARSCHUWING: Gemiddelde bitrate (%.1f kbits/s) na 10 minuten is hoger dan 1200! FFmpeg wordt gestopt...\n", avgBitrateK)
+		if secs >= 600 && avgBitrateK > maxBitrateK {
+			log.Printf("=> WAARSCHUWING: Gemiddelde bitrate (%.1f kbits/s) na 10 minuten is hoger dan %.1f! FFmpeg wordt gestopt...\n", avgBitrateK, maxBitrateK)
 			if cmd.Process != nil {
 				killedByBitrate = true
 				cmd.Process.Kill()
@@ -725,34 +739,43 @@ func scanCR(data []byte, atEOF bool) (advance int, token []byte, err error) {
 func BuildShrunkFailed() {
 	var (
 		videoFile    string
-		failedFiles  Strings
-		skippedFiles Strings
+		skippedFiles Strings // files that didn't need processing
+		doneFiles    Strings // files that were processed
+		failedFiles  Strings // files we couldn't process
 	)
 	ok := true
 	log.Println("Scanning log files for shrink failures")
 
-	failedFilesListFile := Path(ExeDir(), shrunkFailedFile)
-	skippedFilesListFile := Path(ExeDir(), shrunkSkippedFile)
-	failedFiles = SplitLines(string(GetFile(failedFilesListFile)))
-	skippedFiles = SplitLines(string(GetFile(skippedFilesListFile)))
+	doneFiles = SplitLines(string(GetFile(shrunkDoneFile)))
+	failedFiles = SplitLines(string(GetFile(shrunkFailedFile)))
+	skippedFiles = SplitLines(string(GetFile(shrunkSkippedFile)))
 
 	scanExeLogFiles(func(line string) error {
-		if match, fields := IsWildcard(line, "*____ Processing file [*/*]: * ____"); match {
-			if !ok {
-				failedFiles.AddUnique(videoFile)
+		if match, fields := IsWildcard(line, "*____ Processing file [*/*]: * ____", "*--- Processing file [*/*]: * ---"); match {
+			if !ok && videoFile != "" {
+				failedFiles.AddUnique(videoFile) // here this is still the previous video file
 			}
 			videoFile = fields[3]
 			ok = false
 		} else if match, _ := IsWildcard(line, "* (OK)"); match { // files that didn't need compression
-			skippedFiles.AddUnique(videoFile)
+			if videoFile != "" {
+				skippedFiles.AddUnique(videoFile)
+			}
 			ok = true
 		} else if match, _ := IsWildcard(line, "* Finished processing *"); match { // files that didn't compress for whatever reason
+			if videoFile != "" {
+				doneFiles.AddUnique(videoFile)
+			}
 			ok = true
 		}
 		return nil
 	})
-	failedFiles.Sort()
+
 	skippedFiles.Sort()
-	PutFile(failedFilesListFile, []byte(JoinLines(failedFiles...)))
-	PutFile(skippedFilesListFile, []byte(JoinLines(skippedFiles...)))
+	doneFiles.Sort()
+	failedFiles.Sort()
+
+	PutFile(shrunkSkippedFile, []byte(JoinLines(skippedFiles...)))
+	PutFile(shrunkDoneFile, []byte(JoinLines(doneFiles...)))
+	PutFile(shrunkFailedFile, []byte(JoinLines(failedFiles...)))
 }
