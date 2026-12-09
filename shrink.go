@@ -146,9 +146,10 @@ func main() {
 		outputFile := filepath.Join(dir, nameWithoutExt+If(ext != ".mkv", ".mp4", ext))
 		shrinkFile := filepath.Join(dir, nameWithoutExt+"_shrink"+If(ext != ".mkv", ".mp4", ext))
 		unshrinkFile := filepath.Join(dir, nameWithoutExt+"_unshrink"+ext)
+		unshrinkFiles := FindUnshrinkFiles(dir, nameWithoutExt)
 
 		if command == "commit" {
-			if !FileExists(unshrinkFile) && !FileExists(shrinkFile) {
+			if len(unshrinkFiles) == 0 && !FileExists(shrinkFile) {
 				continue // the original file never existed or was already deleted
 			}
 		}
@@ -158,11 +159,15 @@ func main() {
 		ok, err := isValidVideoFile(inputFile)
 		if !ok {
 			log.Println("invalid:,", inputFile, err)
-			if FileExists(unshrinkFile) { // if the file was previously shrunken and the original thereof is still present
-				if ok, _ := isValidVideoFile(unshrinkFile); ok { // if the original file was better than the copy
-					FileDelete(inputFile)               // delete the copy
-					FileRename(unshrinkFile, inputFile) // restore the original to its previous file name
-					log.Println("restored:,", inputFile)
+			if len(unshrinkFiles) > 0 { // if the file was previously shrunken and the original thereof is still present
+				for _, uFile := range unshrinkFiles {
+					if ok, _ := isValidVideoFile(uFile); ok { // if the original file was better than the copy
+						FileDelete(inputFile) // delete the copy
+						restoredFile := filepath.Join(dir, nameWithoutExt+filepath.Ext(uFile))
+						FileRename(uFile, restoredFile) // restore the original with its original extension
+						log.Println("restored:,", restoredFile)
+						break
+					}
 				}
 			} else {
 				FileRename(inputFile, inputFile+".invalid") // playback of that file is not possible so mark them for later actions
@@ -170,12 +175,14 @@ func main() {
 			continue // skip this input file (it is not a valid video)
 		}
 		if command == "commit" {
-			size := FileSize(unshrinkFile)
-			if FileDelete(unshrinkFile) { // delete the original file
-				log.Println("delete:", unshrinkFile, KMG(size)+"b")
-				totalSize += size
+			for _, unshrinkFile := range unshrinkFiles {
+				size := FileSize(unshrinkFile)
+				if FileDelete(unshrinkFile) { // delete the original file(s)
+					log.Println("delete:", unshrinkFile, KMG(size)+"b")
+					totalSize += size
+				}
 			}
-			size = FileSize(shrinkFile)
+			size := FileSize(shrinkFile)
 			if FileDelete(shrinkFile) { // delete the conversion-output file
 				log.Println("delete:", shrinkFile, KMG(size)+"b")
 				totalSize += size

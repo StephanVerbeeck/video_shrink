@@ -333,3 +333,25 @@ func DirRename(src, dst string) bool {
 	// Safe to delete the original directory tree
 	return os.RemoveAll(src) == nil
 }
+
+// FindUnshrinkFiles zoekt in dir naar alle bestanden met de naam "<nameWithoutExt>_unshrink.<ext>",
+// ongeacht de extensie (case-insensitive voor Windows).
+func FindUnshrinkFiles(dir, nameWithoutExt string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+
+	prefix := nameWithoutExt + "_unshrink."
+	var matches []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if len(name) > len(prefix) && strings.EqualFold(name[:len(prefix)], prefix) {
+			matches = append(matches, filepath.Join(dir, name))
+		}
+	}
+	return matches
+}
